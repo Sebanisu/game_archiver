@@ -20,6 +20,7 @@ import tomllib
 import webbrowser
 from asyncio import to_thread
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -71,7 +72,7 @@ CONFIG_DIR = Path.home() / ".config" / "game_archiver"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 GAME_DATA = CONFIG_DIR / "game_data.json"
 DATABASE_FILE = CONFIG_DIR / "game_archiver.db"
-DATABASE_SCHEMA_VERSION = 10
+DATABASE_SCHEMA_VERSION = 11
 RESCAN_INTERVAL_SEC = 1 * 60
 SYNC_STATUS_INTERVAL_SEC = 30
 MIN_GAME_SIZE = 0  # 1024 * 1024  # 1 MB
@@ -405,14 +406,27 @@ class SearchOptions:
 # ============================================================
 
 
-def get_db() -> sqlite3.Connection:
+@contextmanager
+def get_db() -> Iterator[sqlite3.Connection]:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
-    db = sqlite3.connect(DATABASE_FILE)
+    db = sqlite3.connect(
+        DATABASE_FILE,
+        timeout=0.1,
+    )
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
 
-    return db
+    try:
+        yield db
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
 
 
 def create_database(db: sqlite3.Connection):
@@ -428,6 +442,7 @@ def create_database(db: sqlite3.Connection):
             last_played REAL NOT NULL DEFAULT 0,
             launcher TEXT,
             gamescope_enabled BOOLEAN NOT NULL DEFAULT 1
+            environment TEXT NOT NULL DEFAULT '{}'
         )
         """
     )
@@ -611,6 +626,11 @@ def migrate_database(
         migrate_to_v9_and_v10(db)
         set_schema_version(db, 10)
         current_version = 10
+
+    if current_version < 11:
+        migrate_to_v11(db)
+        set_schema_version(db, 11)
+        current_version = 11
     # Future migrations go here
 
 
@@ -622,8 +642,6 @@ def init_database():
             db,
             current_version,
         )
-
-        db.commit()
 
 
 def migrate_to_v2(db: sqlite3.Connection):
@@ -1465,6 +1483,13 @@ def migrate_to_v9_and_v10(db: sqlite3.Connection) -> None:
         )
 
 
+def migrate_to_v11(db: sqlite3.Connection) -> None:
+    db.execute("""
+        ALTER TABLE games
+        ADD COLUMN environment TEXT NOT NULL DEFAULT '{}'
+    """)
+
+
 def _transfer_game_record(
     db: sqlite3.Connection,
     keeper_id: int,
@@ -1565,7 +1590,37 @@ def _transfer_game_record(
                     keeper_id,
                 ),
             )
+            # ----------------------------------------------------------
+            # Merge environment variables.
+            # ----------------------------------------------------------
 
+            environment_rows = db.execute(
+                """
+                SELECT id, environment
+                FROM games
+                WHERE id IN (?, ?)
+                """,
+                (keeper_id, duplicate_id),
+            ).fetchall()
+
+            environments = {
+                row["id"]: json.loads(row["environment"] or "{}")
+                for row in environment_rows
+            }
+
+            merged_environment = dict(environments.get(duplicate_id, {}))
+
+            # The keeper takes precedence when variable names conflict.
+            merged_environment.update(environments.get(keeper_id, {}))
+
+            db.execute(
+                """
+                UPDATE games
+                SET environment = ?
+                WHERE id = ?
+                """,
+                (json.dumps(merged_environment, sort_keys=True), keeper_id),
+            )
     # ----------------------------------------------------------
     # Merge SteamGridDB game metadata.
     # ----------------------------------------------------------
@@ -1811,6 +1866,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
         game.last_played,
         str(game.launcher) if game.launcher is not None else None,
         int(game.gamescope_enabled),
+        json.dumps(game.environment, sort_keys=True),
     )
 
     game_id = game.id
@@ -1822,7 +1878,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
             UPDATE games
             SET path = ?, name = ?, size = ?, mtime = ?,
                 file_count = ?, last_played = ?, launcher = ?,
-                gamescope_enabled = ?
+                gamescope_enabled = ?, environment = ?
             WHERE id = ?
             """,
             (*params, game_id),
@@ -1845,7 +1901,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                         UPDATE games
                         SET path = ?, name = ?, size = ?, mtime = ?,
                             file_count = ?, last_played = ?, launcher = ?,
-                            gamescope_enabled = ?
+                            gamescope_enabled = ?, environment = ?
                         WHERE id = ?
                         """,
                         (*params, game_id),
@@ -1858,9 +1914,10 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                 """
                 INSERT INTO games (
                     path, name, size, mtime, file_count,
-                    last_played, launcher, gamescope_enabled
+                    last_played, launcher, gamescope_enabled,
+                    environment
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     name = excluded.name,
                     size = excluded.size,
@@ -1868,13 +1925,19 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                     file_count = excluded.file_count,
                     last_played = excluded.last_played,
                     launcher = excluded.launcher,
-                    gamescope_enabled = excluded.gamescope_enabled
+                    gamescope_enabled = excluded.gamescope_enabled,
+                    environment = excluded.environment
                 """,
                 params,
             )
-            row = db.execute("SELECT id FROM games WHERE path = ?", (path,)).fetchone()
+            row = db.execute(
+                "SELECT id FROM games WHERE path = ?",
+                (path,),
+            ).fetchone()
+
             if row is None:
                 raise RuntimeError(f"Failed to retrieve database ID for game: {path}")
+
             game_id = row["id"]
 
     game.id = game_id
@@ -2530,8 +2593,6 @@ def migrate_game_data():
         for game_data in data.get("archived", []):
             migrate_game(db, game_data)
 
-        db.commit()
-
 
 def migrate_game(
     db: sqlite3.Connection,
@@ -2841,6 +2902,8 @@ exec {shlex.quote(str(PROTON))} run {shlex.quote(str(launcher))}
     else:
         cmd = [str(launcher)]
 
+    env.update(game.environment)
+
     return LaunchInfo(
         cmd=cmd,
         cwd=launcher.parent,
@@ -2889,6 +2952,7 @@ class Game:
     steam_manifest_checked_for: Path | None = None
     gog_manifest: GogManifest | None = None
     gog_manifest_checked_for: Path | None = None
+    environment: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_row(
@@ -2918,6 +2982,7 @@ class Game:
                 else None
             ),
             gamescope_enabled=bool(row["gamescope_enabled"]),
+            environment=json.loads(row["environment"] or "{}"),
         )
 
         if steam_row is not None:
@@ -5693,8 +5758,6 @@ class GameArchiver(App):
 
                 merged_ids = self.merge_duplicate_game_identities(db)
 
-                db.commit()
-
         except Exception as e:
             self.notify(f"Error saving game data: {type(e).__name__}: {e}")
             raise
@@ -6598,7 +6661,6 @@ class GameArchiver(App):
         try:
             with get_db() as db:
                 purge_game_record(db, game.id, game.path)
-                db.commit()
 
         except (sqlite3.Error, ValueError) as e:
             self.notify(
@@ -6660,6 +6722,7 @@ class GameArchiver(App):
             return
 
         previous_gamescope_enabled = game.gamescope_enabled
+        previous_environment = dict(game.environment)
         self.dialog_open = True
         try:
             selected = await self.push_screen_wait(
@@ -6670,8 +6733,13 @@ class GameArchiver(App):
             )
             gamescope_changed = previous_gamescope_enabled != game.gamescope_enabled
             launcher_changed = selected is not None and selected != game.launcher
+            environment_changed = previous_environment != game.environment
 
-            if not gamescope_changed and not launcher_changed:
+            if (
+                not gamescope_changed
+                and not launcher_changed
+                and not environment_changed
+            ):
                 return
 
             if launcher_changed:
@@ -6694,8 +6762,11 @@ class GameArchiver(App):
                 self.notify(
                     f"Gamescope {'enabled' if game.gamescope_enabled else 'disabled'}"
                 )
-            self.refresh_library_details(game)
+
+            if environment_changed:
+                self.notify("Environment variables updated")
         finally:
+            self.refresh_library_details(game)
             self.dialog_open = False
 
     def action_open_proton_prefix(self):
@@ -7315,8 +7386,6 @@ class GameArchiver(App):
                         ),
                     ),
                 )
-
-            db.commit()
 
         for game in updated_games:
             self.refresh_game_row(game)
@@ -8339,6 +8408,12 @@ class LauncherDialog(ModalScreen[Path | str | None]):
 
     #launchers {
         height: 1fr;
+        min-height: 6;
+        margin-top: 1;
+    }
+
+    #environment {
+        height: 8;
         margin-top: 1;
     }
     """
@@ -8372,11 +8447,68 @@ class LauncherDialog(ModalScreen[Path | str | None]):
 
             yield Checkbox(
                 label="Enable Gamescope",
-                value=self.game.gamescope_enabled if self.game else False,
+                value=self.game.gamescope_enabled,
                 id="gamescope-checkbox",
             )
 
             yield Label("Enter: Select    Escape: Cancel")
+
+            yield Label("Environment Variables (one KEY=VALUE per line)")
+
+            yield TextArea(
+                "\n".join(
+                    f"{key}={value}"
+                    for key, value in sorted(self.game.environment.items())
+                ),
+                id="environment",
+            )
+
+    def parse_environment(self) -> dict[str, str] | None:
+        text = self.query_one("#environment", TextArea).text
+        environment: dict[str, str] = {}
+
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            line = line.strip()
+
+            if not line or line.startswith("#"):
+                continue
+
+            if "=" not in line:
+                self.app.notify(
+                    f"Invalid environment entry on line {line_number}: "
+                    "expected KEY=VALUE.",
+                    severity="warning",
+                )
+                return None
+
+            key, value = line.split("=", 1)
+            key = key.strip()
+
+            valid_key = (
+                bool(key)
+                and key.isascii()
+                and key.replace("_", "a").isalnum()
+                and not key[0].isdigit()
+            )
+
+            if not valid_key:
+                self.app.notify(
+                    f"Invalid environment variable name on line {line_number}: "
+                    f"{key!r}.",
+                    severity="warning",
+                )
+                return None
+
+            if key in environment:
+                self.app.notify(
+                    f"Duplicate environment variable on line {line_number}: {key}.",
+                    severity="warning",
+                )
+                return None
+
+            environment[key] = value
+
+        return environment
 
     @work(thread=True, exclusive=True)
     def load_launchers(self, game: Game) -> None:
@@ -8471,6 +8603,12 @@ class LauncherDialog(ModalScreen[Path | str | None]):
             return
 
         if event.index is not None:
+            environment = self.parse_environment()
+
+            if environment is None:
+                return
+
+            self.game.environment = environment
             self._cancel_event.set()
             self.dismiss(self.launchers[event.index])
 
@@ -8478,7 +8616,7 @@ class LauncherDialog(ModalScreen[Path | str | None]):
         self,
         event: Checkbox.Changed,
     ):
-        if event.checkbox.id == "gamescope-checkbox" and self.game:
+        if event.checkbox.id == "gamescope-checkbox":
             self.game.gamescope_enabled = event.value
 
     def action_dismiss(self) -> None:
@@ -8489,8 +8627,7 @@ class LauncherDialog(ModalScreen[Path | str | None]):
         self.dismiss(None)
 
     def on_mount(self):
-        if self.game:
-            self._launcher_worker = self.load_launchers(self.game)
+        self._launcher_worker = self.load_launchers(self.game)
 
 
 # ============================================================
