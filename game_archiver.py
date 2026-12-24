@@ -3150,9 +3150,7 @@ class Game:
     ) -> Game:
         launcher = row["launcher"]
         compatibility_tool_data = (
-            json.loads(row["compatibility_tool"])
-            if row["compatibility_tool"]
-            else None
+            json.loads(row["compatibility_tool"]) if row["compatibility_tool"] else None
         )
 
         compatibility_tool = (
@@ -3182,7 +3180,7 @@ class Game:
             ),
             gamescope_enabled=bool(row["gamescope_enabled"]),
             environment=json.loads(row["environment"] or "{}"),
-            compatibility_tool=compatibility_tool
+            compatibility_tool=compatibility_tool,
         )
 
         if steam_row is not None:
@@ -6551,6 +6549,29 @@ class GameArchiver(App):
 
         location = get_game_location(game.path) if game.path else None
 
+        is_exe_launcher = (
+            game.launcher is not None
+            and not is_steam_launcher(game.launcher)
+            and Path(game.launcher).suffix.casefold() == ".exe"
+        )
+
+        runtime_info = ""
+
+        if is_exe_launcher:
+            tool = game.compatibility_tool or get_default_compatibility_tool()
+            runtime_info = (
+                f"\nCompatibility Tool: {tool.name} ({tool.kind.value.title()})\n"
+                f"Runtime Executable: {tool.executable}"
+            )
+
+        environment = (
+            "\n".join(
+                f"  {key}={value}" for key, value in sorted(game.environment.items())
+            )
+            if game.environment
+            else "  (None)"
+        )
+
         info.update(
             f"Size: {game.size:,} bytes\n"
             f"Files: {game.file_count:,}\n"
@@ -6561,6 +6582,8 @@ class GameArchiver(App):
             f"Archived/Remote: {game in self.archived_games}\n"
             f"Game Location: {location.name if location else 'Outside configured locations'}\n"
             f"Gamescope: {'Enabled' if game.gamescope_enabled else 'Disabled'}"
+            f"{runtime_info}\n"
+            f"Environment:\n{environment}"
         )
 
         def update_artwork():
@@ -6977,8 +7000,7 @@ class GameArchiver(App):
 
             if compatibility_tool_changed:
                 selected_tool = (
-                    game.compatibility_tool
-                    or get_default_compatibility_tool()
+                    game.compatibility_tool or get_default_compatibility_tool()
                 )
                 self.notify(
                     f"Compatibility tool updated: "
