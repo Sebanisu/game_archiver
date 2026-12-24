@@ -51,6 +51,7 @@ from textual.widgets import (
     Label,
     ListItem,
     ListView,
+    Select,
     Static,
     TextArea,
 )
@@ -72,7 +73,7 @@ CONFIG_DIR = Path.home() / ".config" / "game_archiver"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 GAME_DATA = CONFIG_DIR / "game_data.json"
 DATABASE_FILE = CONFIG_DIR / "game_archiver.db"
-DATABASE_SCHEMA_VERSION = 11
+DATABASE_SCHEMA_VERSION = 12
 RESCAN_INTERVAL_SEC = 1 * 60
 SYNC_STATUS_INTERVAL_SEC = 30
 MIN_GAME_SIZE = 0  # 1024 * 1024  # 1 MB
@@ -114,6 +115,26 @@ PROTON = (
 )
 
 
+class RuntimeKind(StrEnum):
+    PROTON = "proton"
+    WINE = "wine"
+
+
+@dataclass(frozen=True)
+class CompatibilityTool:
+    name: str
+    kind: RuntimeKind
+    executable: Path
+
+
+def get_default_compatibility_tool() -> CompatibilityTool:
+    return CompatibilityTool(
+        name="Proton - Experimental",
+        kind=RuntimeKind.PROTON,
+        executable=PROTON,
+    )
+
+
 class GameLocationType(StrEnum):
     SHARED = "shared"
     ARCHIVED = "archived"
@@ -138,6 +159,159 @@ class GameLocation:
 
     def is_movable(self, remote_available: bool) -> bool:
         return self.move_to is not None and remote_available
+
+
+def discover_compatibility_tools() -> list[CompatibilityTool]:
+
+    tools: dict[tuple[RuntimeKind, Path], CompatibilityTool] = {}
+
+    def add_tool(
+        name: str,
+        kind: RuntimeKind,
+        executable: Path,
+    ) -> None:
+        try:
+            executable = executable.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return
+
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            return
+
+        key = (kind, executable)
+
+        tools.setdefault(
+            key,
+            CompatibilityTool(
+                name=name,
+                kind=kind,
+                executable=executable,
+            ),
+        )
+
+    # ----------------------------------------------------------
+    # Steam installations
+    # ----------------------------------------------------------
+    # todo make all the steam path searches use more canidents like this:
+    steam_candidates = [
+        Path.home() / ".local" / "share" / "Steam",
+        Path.home() / ".steam" / "root",
+        Path.home() / ".steam" / "steam",
+        Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+    ]
+
+    steam_roots: dict[Path, Path] = {}
+
+    for candidate in steam_candidates:
+        if candidate.is_dir():
+            resolved = candidate.resolve()
+            steam_roots.setdefault(resolved, candidate)
+
+    # Discover additional Steam library folders.
+    library_roots: set[Path] = set(steam_roots)
+
+    for steam_root in steam_roots:
+        library_files = [
+            steam_root / "config/libraryfolders.vdf",
+            steam_root / "steamapps/libraryfolders.vdf",
+        ]
+
+        for library_file in library_files:
+            if not library_file.is_file():
+                continue
+
+            try:
+                with library_file.open("r", encoding="utf-8") as file:
+                    data = vdf.load(file)
+            except (OSError, UnicodeError, SyntaxError, ValueError):
+                continue
+
+            libraries = data.get("libraryfolders") or data.get("LibraryFolders") or {}
+
+            for key, entry in libraries.items():
+                if not str(key).isdigit():
+                    continue
+
+                if isinstance(entry, dict):
+                    if entry.get("mounted") not in (None, "1", 1):
+                        continue
+
+                    library_path = entry.get("path")
+                else:
+                    library_path = entry
+
+                if library_path:
+                    library = Path(library_path).expanduser()
+
+                    if library.is_dir():
+                        library_roots.add(library.resolve())
+
+            break
+
+    # ----------------------------------------------------------
+    # Built-in and custom Proton
+    # ----------------------------------------------------------
+    for library_root in library_roots:
+        common = library_root / "steamapps/common"
+
+        if not common.is_dir():
+            continue
+
+        for proton_dir in common.iterdir():
+            executable = proton_dir / "proton"
+
+            if executable.is_file():
+                add_tool(
+                    proton_dir.name,
+                    RuntimeKind.PROTON,
+                    executable,
+                )
+
+    for steam_root in steam_roots:
+        custom_tools = steam_root / "compatibilitytools.d"
+
+        if not custom_tools.is_dir():
+            continue
+
+        for proton_dir in custom_tools.iterdir():
+            executable = proton_dir / "proton"
+
+            if executable.is_file():
+                add_tool(
+                    proton_dir.name,
+                    RuntimeKind.PROTON,
+                    executable,
+                )
+
+    # ----------------------------------------------------------
+    # System Wine executables
+    # ----------------------------------------------------------
+    wine_commands = (
+        "wine",
+        "wine64",
+        "wine-stable",
+        "wine-devel",
+        "wine-staging",
+        "wine-tkg",
+    )
+
+    for command in wine_commands:
+        executable = shutil.which(command)
+
+        if executable:
+            add_tool(
+                command,
+                RuntimeKind.WINE,
+                Path(executable),
+            )
+
+    return sorted(
+        tools.values(),
+        key=lambda tool: (
+            tool.kind != RuntimeKind.PROTON,
+            tool.name.casefold(),
+        ),
+    )
 
 
 def append_steam_locations(game_locations: list[GameLocation]) -> None:
@@ -441,8 +615,9 @@ def create_database(db: sqlite3.Connection):
             file_count INTEGER NOT NULL DEFAULT 0,
             last_played REAL NOT NULL DEFAULT 0,
             launcher TEXT,
-            gamescope_enabled BOOLEAN NOT NULL DEFAULT 1
-            environment TEXT NOT NULL DEFAULT '{}'
+            gamescope_enabled BOOLEAN NOT NULL DEFAULT 1,
+            environment TEXT NOT NULL DEFAULT '{}',
+            compatibility_tool TEXT
         )
         """
     )
@@ -631,6 +806,11 @@ def migrate_database(
         migrate_to_v11(db)
         set_schema_version(db, 11)
         current_version = 11
+
+    if current_version < 12:
+        migrate_to_v12(db)
+        set_schema_version(db, 12)
+        current_version = 12
     # Future migrations go here
 
 
@@ -1490,6 +1670,13 @@ def migrate_to_v11(db: sqlite3.Connection) -> None:
     """)
 
 
+def migrate_to_v12(db: sqlite3.Connection) -> None:
+    db.execute("""
+        ALTER TABLE games
+        ADD COLUMN compatibility_tool TEXT
+    """)
+
+
 def _transfer_game_record(
     db: sqlite3.Connection,
     keeper_id: int,
@@ -1857,6 +2044,18 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
         raise RuntimeError(f"Cannot save game without a path: {game.name}")
 
     path = str(game.path)
+    compatibility_tool = (
+        json.dumps(
+            {
+                "name": game.compatibility_tool.name,
+                "kind": game.compatibility_tool.kind.value,
+                "executable": str(game.compatibility_tool.executable),
+            },
+            sort_keys=True,
+        )
+        if game.compatibility_tool is not None
+        else None
+    )
     params = (
         path,
         game.name,
@@ -1867,6 +2066,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
         str(game.launcher) if game.launcher is not None else None,
         int(game.gamescope_enabled),
         json.dumps(game.environment, sort_keys=True),
+        compatibility_tool,
     )
 
     game_id = game.id
@@ -1878,7 +2078,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
             UPDATE games
             SET path = ?, name = ?, size = ?, mtime = ?,
                 file_count = ?, last_played = ?, launcher = ?,
-                gamescope_enabled = ?, environment = ?
+                gamescope_enabled = ?, environment = ?, compatibility_tool = ?
             WHERE id = ?
             """,
             (*params, game_id),
@@ -1901,7 +2101,7 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                         UPDATE games
                         SET path = ?, name = ?, size = ?, mtime = ?,
                             file_count = ?, last_played = ?, launcher = ?,
-                            gamescope_enabled = ?, environment = ?
+                            gamescope_enabled = ?, environment = ?, compatibility_tool = ?
                         WHERE id = ?
                         """,
                         (*params, game_id),
@@ -1915,9 +2115,9 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                 INSERT INTO games (
                     path, name, size, mtime, file_count,
                     last_played, launcher, gamescope_enabled,
-                    environment
+                    environment, compatibility_tool
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     name = excluded.name,
                     size = excluded.size,
@@ -1926,7 +2126,8 @@ def save_game(db: sqlite3.Connection, game: Game) -> None:
                     last_played = excluded.last_played,
                     launcher = excluded.launcher,
                     gamescope_enabled = excluded.gamescope_enabled,
-                    environment = excluded.environment
+                    environment = excluded.environment,
+                    compatibility_tool = excluded.compatibility_tool
                 """,
                 params,
             )
@@ -2808,6 +3009,7 @@ def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
 
     launcher = Path(launcher)
     env = os.environ.copy()
+    env.update(game.environment)
     env["SDL_VIDEODRIVER"] = "x11"
 
     if launcher.suffix.casefold() == ".sh":
@@ -2816,10 +3018,10 @@ def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
         else:
             cmd = wrap_gamescope(["bash", str(launcher)])
 
-    elif launcher.suffix == ".swf":
+    elif launcher.suffix.casefold() == ".swf":
         cmd = wrap_gamescope(["ruffle", str(launcher)])
 
-    elif launcher.suffix == ".apk" and for_steam == False:
+    elif launcher.suffix.casefold() == ".apk" and for_steam == False:
         cmd = [
             "waydroid",
             "app",
@@ -2827,82 +3029,63 @@ def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
             str(launcher),
         ]
 
-    elif launcher.suffix == ".exe":
+    elif launcher.suffix.casefold() == ".exe":
         if for_steam:
             cmd = [str(launcher)]
         else:
             compat = Path.home() / ".local/share/game_archiver/compatdata" / game.name
-
             compat.mkdir(parents=True, exist_ok=True)
 
-            env["STEAM_COMPAT_DATA_PATH"] = str(compat)
-            env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(
-                Path.home() / ".local/share/Steam"
-            )
+            tool = game.compatibility_tool or get_default_compatibility_tool()
 
-            # env["WINE_FULLSCREEN_FSR"] = "1"
-            # env["DXVK_HUD"] = "full"
+            if tool.kind == RuntimeKind.PROTON:
+                env["WINEPREFIX"] = str(compat)
+                env["PROTONPATH"] = str(tool.executable.parent)
+                env["GAMEID"] = "umu-default"
 
-            bash_cmd = f"""
+                # GE-Proton 11 uses its newer media implementation.
+                if tool.name.startswith("GE-Proton"):
+                    env.pop("PROTON_MEDIA_USE_GST", None)
+                    env.pop("PROTON_MEDIA_FORCE_GST", None)
+
+                bash_cmd = f"""
 set -x
 
 echo "=== Environment ==="
-env | grep -E '^(STEAM|WINE|PROTON|DXVK)'
+env | grep -E '^(WINE|PROTON|GAMEID|STEAM|DXVK)'
 echo
 
-echo "=== Working Directory ==="
-pwd
+echo "=== Compatibility Tool ==="
+echo {shlex.quote(str(tool.executable))}
 echo
 
-echo "=== Proton ==="
-echo {shlex.quote(str(PROTON))}
+echo "=== Prefix ==="
+echo "$WINEPREFIX"
 echo
 
-echo "=== Wine Version ==="
-{shlex.quote(str(PROTON))} run wine --version
-echo
-
-echo "=== Prefix Contents ==="
-find "$STEAM_COMPAT_DATA_PATH" -maxdepth 2
-echo
-
-echo "=== Registry DirectX ==="
-{shlex.quote(str(PROTON))} run reg query "HKLM\\Software\\Microsoft\\DirectX"
-echo
-
-echo "=== Windows System32 ==="
-ls "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32" | grep -i d3d
-echo
-
-echo "=== Installed DLLs ==="
-find "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows" \\
-    \\( -iname "d3d*.dll" -o -iname "d3dx*.dll" -o -iname "xinput*.dll" \\)
-echo
-
-echo "=== Looking for D3DX ==="
-find "$STEAM_COMPAT_DATA_PATH/pfx" -iname "d3dx*.dll"
-echo
-
-echo "=== Looking for XInput ==="
-find "$STEAM_COMPAT_DATA_PATH/pfx" -iname "xinput*.dll"
-echo
-
-echo "=== Launching ==="
-exec {shlex.quote(str(PROTON))} run {shlex.quote(str(launcher))}
+echo "=== Launching through UMU ==="
+exec umu-run {shlex.quote(str(launcher))}
 """
 
-            cmd = [
-                "kitty",
-                "--hold",
-                "bash",
-                "-lc",
-                shlex.join(wrap_gamescope(["bash", "-c", bash_cmd])),
-            ]
+                cmd = [
+                    "kitty",
+                    "--hold",
+                    "bash",
+                    "-lc",
+                    shlex.join(wrap_gamescope(["bash", "-c", bash_cmd])),
+                ]
+
+            else:
+                env["WINEPREFIX"] = str(compat)
+                cmd = wrap_gamescope(
+                    [
+                        str(tool.executable),
+                        str(launcher),
+                    ]
+                )
 
     else:
         cmd = [str(launcher)]
-
-    env.update(game.environment)
 
     return LaunchInfo(
         cmd=cmd,
@@ -2953,6 +3136,7 @@ class Game:
     gog_manifest: GogManifest | None = None
     gog_manifest_checked_for: Path | None = None
     environment: dict[str, str] = field(default_factory=dict)
+    compatibility_tool: CompatibilityTool | None = None
 
     @classmethod
     def from_row(
@@ -2965,6 +3149,21 @@ class Game:
         selected_rows: Iterator[tuple[ArtworkType, dict]] | None = None,
     ) -> Game:
         launcher = row["launcher"]
+        compatibility_tool_data = (
+            json.loads(row["compatibility_tool"])
+            if row["compatibility_tool"]
+            else None
+        )
+
+        compatibility_tool = (
+            CompatibilityTool(
+                name=compatibility_tool_data["name"],
+                kind=RuntimeKind(compatibility_tool_data["kind"]),
+                executable=Path(compatibility_tool_data["executable"]),
+            )
+            if compatibility_tool_data is not None
+            else None
+        )
 
         game = cls(
             id=row["id"],
@@ -2983,6 +3182,7 @@ class Game:
             ),
             gamescope_enabled=bool(row["gamescope_enabled"]),
             environment=json.loads(row["environment"] or "{}"),
+            compatibility_tool=compatibility_tool
         )
 
         if steam_row is not None:
@@ -5350,7 +5550,9 @@ class GameArchiver(App):
                     mtime = ?,
                     file_count = ?,
                     launcher = COALESCE(?, launcher),
-                    gamescope_enabled = ?
+                    gamescope_enabled = ?,
+                    environment = ?,
+                    compatibility_tool = ?
                 WHERE id = ?
                 """,
                 (
@@ -5361,6 +5563,8 @@ class GameArchiver(App):
                     source_row["file_count"],
                     source_row["launcher"],
                     source_row["gamescope_enabled"],
+                    source_row["environment"],
+                    source_row["compatibility_tool"],
                     keeper_id,
                 ),
             )
@@ -6723,6 +6927,7 @@ class GameArchiver(App):
 
         previous_gamescope_enabled = game.gamescope_enabled
         previous_environment = dict(game.environment)
+        previous_compatibility_tool = game.compatibility_tool
         self.dialog_open = True
         try:
             selected = await self.push_screen_wait(
@@ -6734,11 +6939,15 @@ class GameArchiver(App):
             gamescope_changed = previous_gamescope_enabled != game.gamescope_enabled
             launcher_changed = selected is not None and selected != game.launcher
             environment_changed = previous_environment != game.environment
+            compatibility_tool_changed = (
+                previous_compatibility_tool != game.compatibility_tool
+            )
 
             if (
                 not gamescope_changed
                 and not launcher_changed
                 and not environment_changed
+                and not compatibility_tool_changed
             ):
                 return
 
@@ -6765,6 +6974,16 @@ class GameArchiver(App):
 
             if environment_changed:
                 self.notify("Environment variables updated")
+
+            if compatibility_tool_changed:
+                selected_tool = (
+                    game.compatibility_tool
+                    or get_default_compatibility_tool()
+                )
+                self.notify(
+                    f"Compatibility tool updated: "
+                    f"{Path(selected_tool.executable).parent.name}"
+                )
         finally:
             self.refresh_library_details(game)
             self.dialog_open = False
@@ -8436,6 +8655,39 @@ class LauncherDialog(ModalScreen[Path | str | None]):
         self._launcher_worker = None
         self.max_depth = max_depth
 
+        self.compatibility_tools = discover_compatibility_tools()
+
+        self.runtime_by_path = {
+            str(tool.executable): tool for tool in self.compatibility_tools
+        }
+
+        selected_tool = game.compatibility_tool or get_default_compatibility_tool()
+
+        try:
+            self.selected_runtime_path = str(
+                selected_tool.executable.resolve(strict=True)
+            )
+        except (OSError, RuntimeError):
+            self.selected_runtime_path = str(selected_tool.executable)
+
+        self.runtime_options = [
+            (
+                f"{tool.name} ({tool.kind.value.title()})",
+                str(tool.executable),
+            )
+            for tool in self.compatibility_tools
+        ]
+
+        # Preserve an existing selection even if the runtime is no longer installed.
+        if self.selected_runtime_path not in self.runtime_by_path:
+            self.runtime_options.insert(
+                0,
+                (
+                    f"Unavailable: {selected_tool.name}",
+                    self.selected_runtime_path,
+                ),
+            )
+
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label("[b]Select Game Launcher[/b]")
@@ -8451,6 +8703,15 @@ class LauncherDialog(ModalScreen[Path | str | None]):
                 id="gamescope-checkbox",
             )
 
+            yield Label("Compatibility Tool")
+
+            yield Select(
+                self.runtime_options,
+                value=self.selected_runtime_path,
+                allow_blank=False,
+                id="runtime-select",
+            )
+
             yield Label("Enter: Select    Escape: Cancel")
 
             yield Label("Environment Variables (one KEY=VALUE per line)")
@@ -8462,6 +8723,14 @@ class LauncherDialog(ModalScreen[Path | str | None]):
                 ),
                 id="environment",
             )
+
+            yield Button("Copy Environment", id="copy-environment")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "copy-environment":
+            environment = self.query_one("#environment", TextArea).text
+            self.app.copy_to_clipboard(environment)
+            self.app.notify("Environment variables copied.")
 
     def parse_environment(self) -> dict[str, str] | None:
         text = self.query_one("#environment", TextArea).text
@@ -8599,18 +8868,42 @@ class LauncherDialog(ModalScreen[Path | str | None]):
         self,
         event: ListView.Selected,
     ) -> None:
-        if self.cancelled():
+        if self.cancelled() or event.index is None:
             return
 
-        if event.index is not None:
-            environment = self.parse_environment()
+        environment = self.parse_environment()
 
-            if environment is None:
-                return
-
+        if environment is None:
+            self.app.notify(
+                "Invalid environment variables. Previous settings were preserved.",
+                severity="warning",
+            )
+        else:
             self.game.environment = environment
-            self._cancel_event.set()
-            self.dismiss(self.launchers[event.index])
+
+        runtime_path = self.query_one("#runtime-select", Select).value
+        runtime = self.runtime_by_path.get(str(runtime_path))
+
+        if runtime is None:
+            self.app.notify(
+                "The selected compatibility tool is unavailable. "
+                "Previous selection was preserved.",
+                severity="warning",
+            )
+        else:
+            default_tool = get_default_compatibility_tool()
+            default_executable = default_tool.executable.resolve()
+
+            if (
+                runtime.kind == default_tool.kind
+                and runtime.executable == default_executable
+            ):
+                self.game.compatibility_tool = None
+            else:
+                self.game.compatibility_tool = runtime
+
+        self._cancel_event.set()
+        self.dismiss(self.launchers[event.index])
 
     def on_checkbox_changed(
         self,
