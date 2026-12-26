@@ -38,8 +38,14 @@ from rich.traceback import install
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Grid, Horizontal, Vertical
-from textual.events import ScreenResume, ScreenSuspend
+from textual.containers import (
+    Container,
+    Grid,
+    Horizontal,
+    Vertical,
+    VerticalScroll,
+)
+from textual.events import Resize, ScreenResume, ScreenSuspend
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import (
@@ -4971,6 +4977,33 @@ class GameRow(ListItem):
         self.refresh_tooltip()
 
 
+class LibraryArtwork(Vertical):
+    def __init__(self) -> None:
+        super().__init__(id="details-artwork")
+        self.image_size: tuple[int, int] | None = None
+
+    def set_image_size(
+        self,
+        image_size: tuple[int, int] | None,
+    ) -> None:
+        self.image_size = image_size
+        self.update_artwork_height()
+
+    def on_resize(self, event: Resize) -> None:
+        self.update_artwork_height()
+
+    def update_artwork_height(self) -> None:
+        if self.image_size is None or self.size.width <= 0:
+            return
+
+        image_width, image_height = self.image_size
+
+        height = round(
+            (self.size.width * image_height / image_width) / 2
+        )
+
+        self.styles.height = max(1, height)
+
 # ============================================================
 # APP
 # ============================================================
@@ -5061,8 +5094,8 @@ class GameArchiver(App):
             self.library_view = ListView(id="library")
             yield self.library_view
 
-            with Vertical(id="library-details"):
-                yield Vertical(id="details-artwork")
+            with VerticalScroll(id="library-details"):
+                yield LibraryArtwork()
                 yield Static("", id="details-info")
 
         with Horizontal(id="search-bar"):
@@ -5206,7 +5239,7 @@ class GameArchiver(App):
         if generation != self._artwork_generation:
             return
 
-        container = self.query_one("#details-artwork", Vertical)
+        container = self.query_one("#details-artwork", LibraryArtwork)
 
         await container.remove_children()
 
@@ -5249,9 +5282,11 @@ class GameArchiver(App):
         if not self.artwork_update_is_current(game, generation):
             return
 
-        container = self.query_one("#details-artwork", Vertical)
+        container = self.query_one("#details-artwork", LibraryArtwork)
 
         await container.remove_children()
+        container.set_image_size(None)
+        container.styles.height = 0
 
         if not self.artwork_update_is_current(game, generation):
             return
@@ -5283,9 +5318,7 @@ class GameArchiver(App):
             return
 
         if artwork_type is ArtworkType.HERO:
-            width = container.size.width or 1
-            height = round((width * image_height / image_width) / 2)
-            container.styles.height = height
+            container.set_image_size((image_width, image_height))
         else:
             container.styles.height = 10
 
