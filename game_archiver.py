@@ -2975,14 +2975,13 @@ class LaunchInfo:
 
 
 def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
+
+    env = os.environ.copy()
+    env.update(game.environment)
+    env["SDL_VIDEODRIVER"] = "x11"
+
     def wrap_gamescope(cmd: list[str]) -> list[str]:
-        if not game.gamescope_enabled:
-            return cmd
-
-        if for_steam:
-            return cmd
-
-        if not shutil.which("gamescope"):
+        if not game.gamescope_enabled or for_steam or not shutil.which("gamescope"):
             return cmd
 
         return [
@@ -2997,8 +2996,6 @@ def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
             "-H",
             "1080",
             "--force-grab-cursor",
-            "--backend",
-            "sdl",
             "--",
             *cmd,
         ]
@@ -3014,9 +3011,6 @@ def get_launch_info(game: Game, *, for_steam: bool = False) -> LaunchInfo:
         raise RuntimeError("Steam URI launchers must be opened directly.")
 
     launcher = Path(launcher)
-    env = os.environ.copy()
-    env.update(game.environment)
-    env["SDL_VIDEODRIVER"] = "x11"
 
     if launcher.suffix.casefold() == ".sh":
         if for_steam:
@@ -4998,11 +4992,10 @@ class LibraryArtwork(Vertical):
 
         image_width, image_height = self.image_size
 
-        height = round(
-            (self.size.width * image_height / image_width) / 2
-        )
+        height = round((self.size.width * image_height / image_width) / 2)
 
         self.styles.height = max(1, height)
+
 
 # ============================================================
 # APP
