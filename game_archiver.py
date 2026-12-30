@@ -85,6 +85,8 @@ SYNC_STATUS_INTERVAL_SEC = 30
 MIN_GAME_SIZE = 0  # 1024 * 1024  # 1 MB
 LOGGING_ENABLED = False  # DEBUG
 LOGGING_FILE = "/tmp/game_archiver-debug.log"
+SAVE_COOLDOWN_SEC = 2.0
+SAVE_RETRY_SEC = 1.0
 
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -592,7 +594,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
 
     db = sqlite3.connect(
         DATABASE_FILE,
-        timeout=0.1,
+        timeout=5.0,
     )
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
@@ -5228,6 +5230,10 @@ class GameArchiver(App):
         self.highlighted_game_path: Path | None = None
         self._suspended_game_path: Path | None = None
 
+        self._save_pending: bool = False
+        self._save_in_progress: bool = False
+        self._save_timer: Timer | None = None
+
     async def clear_library_artwork(self, generation: int):
         if generation != self._artwork_generation:
             return
@@ -5969,31 +5975,132 @@ class GameArchiver(App):
             self.notify(f"Error loading game data: {type(e).__name__}: {e}")
 
     def save_game_data(self) -> None:
-        debug_log("DEBUG: save_game_data called")
+        """Request a save of the current in-memory game data."""
+        self._save_pending = True
+
+        # A save is already running or a cooldown/retry is scheduled.
+        if self._save_in_progress or self._save_timer is not None:
+            return
+
+        # No cooldown: save immediately.
+        self.flush_pending_save()
+
+    def schedule_pending_save(self, delay: float) -> None:
+        """Schedule a pending save if one isn't already scheduled."""
+        if self._save_timer is not None:
+            self._save_timer.stop()
+
+        self._save_timer = self.set_timer(
+            delay,
+            self._on_save_timer,
+        )
+
+    def _on_save_timer(self) -> None:
+        self._save_timer = None
+
+        if self._save_pending:
+            self.flush_pending_save()
+
+    def flush_pending_save(self) -> None:
+        """Persist pending changes to SQLite."""
+        if not self._save_pending or self._save_in_progress:
+            return
+
+        self._save_in_progress = True
+        self._save_pending = False
+
+        try:
+            self._perform_save_game_data()
+
+        except sqlite3.OperationalError as e:
+            self._save_pending = True
+
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                debug_log(f"Database busy; retrying save: {e}")
+                self.schedule_pending_save(SAVE_RETRY_SEC)
+            else:
+                self.notify(
+                    f"Error saving game data: {type(e).__name__}: {e}",
+                    severity="error",
+                )
+                self.schedule_pending_save(5.0)
+        except sqlite3.IntegrityError:
+            debug_log("Database integrity error during save")
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._save_pending = True
+            self.notify(
+                f"Error saving game data: {type(e).__name__}: {e}",
+                severity="error",
+            )
+            self.schedule_pending_save(5.0)
+
+        else:
+            # Start the cooldown after a successful save.
+            self.schedule_pending_save(SAVE_COOLDOWN_SEC)
+
+        finally:
+            self._save_in_progress = False
+
+    def _perform_save_game_data(self) -> None:
+        """Perform the actual SQLite transaction."""
+        debug_log("DEBUG: performing game data save")
 
         merged_ids = {}
 
-        try:
-            with get_db() as db:
-                games = (
-                    self.shared_games + self.archived_games + self.library_only_games
-                )
+        with get_db() as db:
+            games = self.shared_games + self.archived_games + self.library_only_games
 
-                reconcile_game_paths(db, games)
+            reconcile_game_paths(db, games)
 
-                for game in games:
-                    save_game(db, game)
+            for game in games:
+                save_game(db, game)
 
-                merged_ids = self.merge_duplicate_game_identities(db)
+            merged_ids = self.merge_duplicate_game_identities(db)
 
-        except Exception as e:
-            self.notify(f"Error saving game data: {type(e).__name__}: {e}")
-            raise
-
-        # Update in-memory collections after the database commit succeeds.
+        # Update in-memory collections only after the database commit succeeds.
         if merged_ids:
             self.collapse_duplicate_games(merged_ids)
             self.refresh_views()
+
+    def _flush_pending_save_for_shutdown(self) -> bool:
+        """Stop the save timer and persist any outstanding changes."""
+        if self._save_timer is not None:
+            self._save_timer.stop()
+            self._save_timer = None
+
+        if not self._save_pending:
+            return True
+
+        if self._save_in_progress:
+            debug_log("Cannot flush pending save: save already in progress")
+            return False
+
+        try:
+            self._perform_save_game_data()
+
+        except Exception as e:  # noqa: BLE001
+            debug_log(f"Final database save failed: {type(e).__name__}: {e}")
+            return False
+
+        self._save_pending = False
+        debug_log("Final pending database changes saved")
+        return True
+
+    def action_quit(self) -> None:
+        """Save pending changes before quitting."""
+        if not self._flush_pending_save_for_shutdown():
+            self.notify(
+                "Unable to save pending changes. Check the debug log before quitting.",
+                severity="error",
+            )
+            return
+
+        self.exit()
+
+    def on_unmount(self) -> None:
+        """Final fallback when the app is unmounted."""
+        self._flush_pending_save_for_shutdown()
 
     async def get_selected_artwork_path(
         self,
@@ -6116,9 +6223,9 @@ class GameArchiver(App):
             # Update only fields that have changed.
             existing = entries[key]
 
-            for field, value in desired.items():
-                if existing.get(field) != value:
-                    existing[field] = value
+            for fieldvar, value in desired.items():
+                if existing.get(fieldvar) != value:
+                    existing[fieldvar] = value
                     changed = True
 
         # Keep Steam artwork filenames in sync if the appid changed.
@@ -7619,40 +7726,7 @@ class GameArchiver(App):
             return
 
         # Persist only the updated SteamGridDB records.
-        with get_db() as db:
-            for game in updated_games:
-                sgdb = game.steamgriddb
-                sgdb_game = sgdb["game"]
-
-                db.execute(
-                    """
-                    INSERT INTO steamgriddb_games (
-                        game_id,
-                        sgdb_id,
-                        name,
-                        search,
-                        game_data
-                    )
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(game_id) DO UPDATE SET
-                        sgdb_id = excluded.sgdb_id,
-                        name = excluded.name,
-                        search = excluded.search,
-                        game_data = excluded.game_data
-                    """,
-                    (
-                        game.id,
-                        sgdb_game["id"],
-                        sgdb_game.get("name"),
-                        sgdb["search"],
-                        json.dumps(
-                            sgdb_game,
-                            indent=2,
-                            sort_keys=True,
-                            default=json_default,
-                        ),
-                    ),
-                )
+        self.save_game_data()
 
         for game in updated_games:
             self.refresh_game_row(game)
